@@ -5,7 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 // Exercise the actual inline game without an MQTT connection or browser install.
-async function game() {
+// `globals` replaces parts of the page's environment, such as the relay or the clock.
+async function game(globals = {}) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
     .replace(/\nrender\(\);\s*$/, '');
@@ -37,6 +38,7 @@ async function game() {
     location: { hash: '', search: '?local', origin: 'http://localhost', pathname: '/' },
     history: { replaceState() {} }, addEventListener() {},
     setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    ...globals,
   });
   vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,getId:()=>ME,setRoom:code=>view.joinCode=code};', context);
   await context.api.identity;
@@ -89,6 +91,35 @@ test('an on-time guess is accepted once', async () => {
   Host.guess(getId(), 99);
   assert.equal(Host.guesses[getId()], 42);
   assert.equal(Host.s.players[0].guessed, true);
+});
+
+test("the host's page going away closes the room and stops the host's timers", async () => {
+  // A fake same-browser channel and clock, so the test can see what outlives the room.
+  const timers = new Map(), listeners = [], channels = [];
+  let nextTimer = 1;
+  const schedule = (fn, ms) => { timers.set(nextTimer, ms); return nextTimer++; };
+  class Channel {
+    constructor() { this.closed = false; channels.push(this); }
+    postMessage() {}
+    close() { this.closed = true; }
+  }
+  const { Host } = await game({
+    BroadcastChannel: Channel,
+    setTimeout: schedule, setInterval: schedule,
+    clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
+    addEventListener: (type, fn) => listeners.push({ type, fn }),
+  });
+  const running = ms => [...timers.values()].filter(t => t === ms).length;
+  await Host.start('Ian');
+  Host.s.players.push({ id: 'b'.repeat(32), name: 'Guest', score: 0, online: true, guessed: false, last: 0 });
+  Host.begin();
+  await Host.outbox;
+  assert.equal(running(5000), 1, 'the offline sweep runs while the room is open');
+  assert.equal(running(35000), 1, 'and so does the round timer');
+
+  for (const { fn } of listeners.filter(l => l.type === 'pagehide')) fn();
+  assert.equal(channels[0].closed, true, 'the room is closed');
+  assert.equal(running(5000) + running(35000), 0, 'neither timer outlives the room');
 });
 
 for (const total of [4, 8, 12]) {
