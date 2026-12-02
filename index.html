@@ -344,7 +344,7 @@ let tick = null, recvAt = 0, myName = "", joinTimer = null;
 
 /* ---------------- host engine (the host's browser is the referee) ---------------- */
 const Host = {
-  code:null, t:null, s:null, guesses:{}, deck:[], timer:null, seen:{}, lastTs:{}, inbox:Promise.resolve(), outbox:Promise.resolve(),
+  code:null, t:null, s:null, guesses:{}, deck:[], timer:null, sweeper:null, seen:{}, lastTs:{}, inbox:Promise.resolve(), outbox:Promise.resolve(),
   async start(name){
     for (let tries=0; tries<5 && !this.t; tries++){
       const code = randCode();
@@ -354,8 +354,12 @@ const Host = {
     if(!this.t) throw new Error("no code");
     this.s = {code:this.code, phase:"lobby", host:ME, players:[{id:ME,name,score:0,online:true,guessed:false,last:0}], round:0, total:DEFAULT_ROUNDS, q:null, msLeft:0, reveal:null, v:0};
     isHost = true; this.push();
-    setInterval(()=>this.sweep(), 5000);
-    addEventListener("pagehide", ()=>this.t.close());
+    this.sweeper = setInterval(()=>this.sweep(), 5000);
+    addEventListener("pagehide", ()=>this.stop());
+  },
+  stop(){  // the host's page is going away: close the room and stop the timers that run it
+    clearInterval(this.sweeper); clearTimeout(this.timer); this.sweeper = this.timer = null;
+    this.t.close();
   },
   onUp(env){ this.inbox = this.inbox.then(()=>this.receive(env)).catch(()=>{}); },  // one at a time, in order
   async receive(env){
