@@ -5,7 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 // Exercise the actual inline game without an MQTT connection or browser install.
-async function game() {
+// `globals` replaces parts of the page's environment, such as the relay or the clock.
+async function game(globals = {}) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
     .replace(/\nrender\(\);\s*$/, '');
@@ -37,8 +38,10 @@ async function game() {
     location: { hash: '', search: '?local', origin: 'http://localhost', pathname: '/' },
     history: { replaceState() {} }, addEventListener() {},
     setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    ...globals,
   });
-  vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,getId:()=>ME,setRoom:code=>view.joinCode=code};', context);
+  vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,joinGame,render,seal,' +
+    'getId:()=>ME,getView:()=>view,getPub:()=>pub,setRoom:code=>view.joinCode=code};', context);
   await context.api.identity;
   return { ...context.api, nodes, document };
 }
@@ -128,4 +131,112 @@ test('final scorecards preserve ties, skip tied places, and keep each player on 
   assert.equal(scorecardText(ranked, 4),
     'Ballpark final standings\n4 rounds\n\n1. Zoë — 7 pts\n1. Guest Two — 7 pts\n3. Kai — 2 pts\n4. Lee — 0 pts\n');
   assert.equal(players[0].name, 'Kai', 'rendering the standings leaves the game roster in join order');
+});
+
+// A fake MQTT relay and clock, so a test can see which connections and timers
+// each join attempt leaves running. The relay reports a live room for any code.
+function relay({ connects = true } = {}) {
+  const clients = [];
+  const timers = new Map();
+  const listeners = [];
+  let nextTimer = 1;
+  class Client {
+    constructor() {
+      this.handlers = {};
+      this.ended = false;
+      clients.push(this);
+      if (connects) queueMicrotask(() => this.emit('connect'));
+    }
+    on(event, fn) { (this.handlers[event] ??= []).push(fn); }
+    once(event, fn) { this.on(event, fn); }
+    emit(event, ...args) { for (const fn of this.handlers[event] ?? []) fn(...args); }
+    removeAllListeners(event) { delete this.handlers[event]; }
+    subscribe(topics) {
+      for (const topic of [topics].flat()) {
+        if (topic.endsWith('/alive')) queueMicrotask(() => this.emit('message', topic, Buffer.from('f'.repeat(32))));
+      }
+    }
+    unsubscribe() {}
+    publish() {}
+    end() { this.ended = true; }
+  }
+  const schedule = repeat => (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms, repeat }); return id; };
+  return {
+    clients, listeners,
+    globals: {
+      location: { hash: '', search: '', origin: 'https://example.test', pathname: '/' },
+      mqtt: { connect: () => new Client() },
+      setTimeout: schedule(false), setInterval: schedule(true),
+      clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
+      addEventListener: (type, fn) => listeners.push({ type, fn }),
+    },
+    running: ms => [...timers.values()].filter(timer => timer.ms === ms).length,
+    fire(ms) {
+      for (const [id, timer] of [...timers]) {
+        if (timer.ms !== ms || !timers.has(id)) continue;
+        if (!timer.repeat) timers.delete(id);
+        timer.fn();
+      }
+    },
+  };
+}
+const send = (client, topic, body) => client.emit('message', topic, Buffer.from(JSON.stringify(body)));
+async function until(check) {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(check(), 'timed out waiting for the page');
+}
+function join(g, code) {
+  g.render();  // the home screen, with its name and code inputs
+  g.nodes.get('#name').value = 'Ian';
+  g.nodes.get('#code').value = code;
+  return g.joinGame();
+}
+
+test('giving up on a host that never answers closes the connection and stops its timers', async () => {
+  const r = relay();
+  const g = await game(r.globals);
+  await join(g, 'ABCD');
+  assert.equal(r.running(5000), 1, 'a heartbeat runs while waiting for the host');
+  r.fire(15000);
+  assert.equal(g.getView().screen, 'home');
+  assert.match(g.getView().error, /didn't respond/);
+  assert.equal(r.clients[0].ended, true, 'the relay connection is closed');
+  assert.equal(r.running(3000) + r.running(5000), 0, 'no join retries or heartbeats are left running');
+});
+
+test('joining again after a full room leaves only the new attempt running', async () => {
+  const r = relay();
+  const g = await game(r.globals);
+  await join(g, 'FULL');
+  // The host lists the room without us, then says it is full. The page's own key stands in for the
+  // host's: a player pins whichever key signs the room's first state.
+  const host = g.getId();
+  const guest = { id: 'b'.repeat(32), name: 'Guest', score: 0, online: true, guessed: false, last: 0 };
+  send(r.clients[0], 'ballpark-ia/v1/FULL/state', await g.seal({
+    code: 'FULL', host, phase: 'lobby', players: [guest], round: 0, total: 8, q: null, msLeft: 0, reveal: null, v: 1,
+  }));
+  await until(() => g.getPub()?.code === 'FULL');
+  send(r.clients[0], `ballpark-ia/v1/FULL/dm/${host}`, await g.seal({ t: 'full', to: host, room: 'FULL' }));
+  await until(() => g.getView().screen === 'home');
+  assert.match(g.getView().error, /full/);
+
+  await join(g, 'ABCD');
+  assert.equal(r.clients.length, 2);
+  assert.equal(r.clients[0].ended, true, "the full room's connection is closed");
+  assert.equal(r.running(5000), 1, 'one heartbeat');
+  assert.equal(r.running(3000), 1, 'one join retry loop');
+  assert.equal(r.running(15000), 1, "one give-up timer, so the first attempt's can't end this one");
+  assert.equal(r.listeners.filter(l => l.type === 'pagehide').length, 1, 'one pagehide handler');
+});
+
+test('a relay connection that never opens is closed when the join gives up', async () => {
+  const r = relay({ connects: false });
+  const g = await game(r.globals);
+  const joining = join(g, 'ABCD');
+  await until(() => r.running(12000) === 1);
+  r.fire(12000);
+  await joining;
+  assert.equal(g.getView().screen, 'home');
+  assert.match(g.getView().error, /Couldn't reach/);
+  assert.equal(r.clients[0].ended, true, 'the client stops retrying in the background');
 });

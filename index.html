@@ -269,8 +269,8 @@ function mq(will){
   return mqtt.connect(BROKER, {clientId:"bp_"+Math.random().toString(36).slice(2,12), clean:true, keepalive:15,
     reconnectPeriod:2000, connectTimeout:10000, will});
 }
-function connected(c){
-  return new Promise((res, rej) => { const t=setTimeout(()=>rej({type:"timeout"}),12000); c.once("connect",()=>{clearTimeout(t);res();}); });
+function connected(c){  // gives up after 12 s and ends the client, so it doesn't keep retrying in the background
+  return new Promise((res, rej) => { const t=setTimeout(()=>{ c.end(true); rej({type:"timeout"}); },12000); c.once("connect",()=>{clearTimeout(t);res();}); });
 }
 const enc = o => JSON.stringify(o);
 const dec = b => { try{ const s=b.toString(); return s?JSON.parse(s):null; }catch(e){ return null; } };
@@ -307,20 +307,21 @@ async function openHost(code, onUp){
   };
 }
 
-/* player: openClient(code, handlers) -> {send(d)} ; rejects {type:"not-found"} when no live room has that code */
+/* player: openClient(code, handlers) -> {send(d), close()} ; rejects {type:"not-found"} when no live room has that code */
 async function openClient(code, h){
   if (LOCAL){
     const ch = new BroadcastChannel("bp-"+code);
     ch.onmessage = e => { const m=e.data; if(m.k==="state") h.state(m.d); else if(m.k==="dm"&&m.id===ME) h.dm(m.d); else if(m.k==="gone") h.gone(); };
-    const api = { send:d=>ch.postMessage({k:"up",d}) };
+    const api = { send:d=>ch.postMessage({k:"up",d}), close:()=>ch.close() };
     ch.postMessage({k:"hello"});
     return api;
   }
   const c = mq();  // no last will: a will can't carry a fresh signature, so a dropped player times out instead
   await connected(c);
-  let alive = false, goneTimer = null, found;
+  let alive = false, goneTimer = null, found, closed = false;
   const foundP = new Promise(r => found = r);
   c.on("message", (tp, b) => {
+    if (closed) return;
     if (tp===topic(code,"alive")){
       if (b.length){ alive=true; clearTimeout(goneTimer); found(true); }
       else if (alive){ clearTimeout(goneTimer); goneTimer=setTimeout(h.gone, 8000); } // allow a host reconnect
@@ -330,7 +331,8 @@ async function openClient(code, h){
   c.subscribe([topic(code,"alive"), topic(code,"state"), topic(code,"dm/"+ME)], {qos:1});
   setTimeout(()=>found(false), 4000);
   if (!(await foundP)){ c.end(true); throw {type:"not-found"}; }
-  const api = { send: d => c.publish(topic(code,"up"), enc(d), {qos:1}) };
+  const api = { send: d => c.publish(topic(code,"up"), enc(d), {qos:1}),
+                close: () => { closed = true; clearTimeout(goneTimer); c.end(true); } };
   c.on("connect", () => h.reconnected && h.reconnected());
   return api;
 }
@@ -340,7 +342,7 @@ let view = {screen:"home", error:"", joinCode:(location.hash.slice(1)||"").toUpp
 let pub = null;          // public game state from host
 let net = null;          // player connection
 let isHost = false;
-let tick = null, recvAt = 0, myName = "", joinTimer = null;
+let tick = null, recvAt = 0, myName = "", joinTimer = null, hbTimer = null, joinDeadline = null;
 
 /* ---------------- host engine (the host's browser is the referee) ---------------- */
 const Host = {
@@ -464,6 +466,14 @@ function sendUp(d){
     byeEnv = await seal({t:"bye", from:ME, room, ts:nextTs()});
   }).catch(()=>{});
 }
+/* stop everything a join started: join retries, heartbeat, the give-up timer and the relay connection */
+function leaveRoom(){
+  clearInterval(joinTimer); clearInterval(hbTimer); clearTimeout(joinDeadline);
+  joinTimer = hbTimer = joinDeadline = null;
+  if(net){ net.close(); net = null; }
+  byeEnv = null;
+}
+addEventListener("pagehide", () => { if(net && byeEnv) net.send(byeEnv); });  // once per page, not once per join
 function onState(raw){
   const s = validState(raw);
   if(!s) return;                                      // malformed or hostile state: drop it
@@ -493,7 +503,7 @@ async function joinGame(){
   if(!name){ view.error="Enter your name first."; return render(); }
   if(code.length!==4){ view.error="Room codes are 4 letters."; return render(); }
   saveName(name); myName=name.slice(0,20); view.joinCode=code; view.screen="connecting"; render();
-  hostKey = null; pub = null; byeEnv = null;          // a new room: forget the last room's host pin
+  leaveRoom(); hostKey = null; pub = null;            // a new room: stop the last attempt and forget its host pin
   try{ await identity; }catch(e){ view.screen="home"; view.error="This browser can't sign game messages. Open the game over https in a current browser."; return render(); }
   try{
     net = await openClient(code, {
@@ -501,16 +511,15 @@ async function joinGame(){
       dm: async env => {
         if(!hostKey) return;
         const m = await unseal(env, {expectKey:hostKey});
-        if(m && m.t==="full" && m.to===ME && m.room===code){ clearInterval(joinTimer); view.screen="home"; view.error="That game is full (8 players max)."; render(); }
+        if(m && m.t==="full" && m.to===ME && m.room===code){ leaveRoom(); view.screen="home"; view.error="That game is full (8 players max)."; render(); }
       },
-      gone: () => { view.screen="ended"; render(); },
+      gone: () => { leaveRoom(); view.screen="ended"; render(); },
       reconnected: () => net && sendUp({t:"join", name:myName})
     });
     const hello = () => sendUp({t:"join", name:myName});
     hello(); joinTimer = setInterval(hello, 3000);        // repeat until the host lists us
-    setInterval(()=>sendUp({t:"hb"}), 5000);
-    addEventListener("pagehide", () => { if(byeEnv) net.send(byeEnv); });
-    setTimeout(()=>{ if(view.screen==="connecting"){ clearInterval(joinTimer); view.screen="home"; view.error="The host didn't respond. Check the code and try again."; render(); } }, 15000);
+    hbTimer = setInterval(()=>sendUp({t:"hb"}), 5000);
+    joinDeadline = setTimeout(()=>{ if(view.screen==="connecting"){ leaveRoom(); view.screen="home"; view.error="The host didn't respond. Check the code and try again."; render(); } }, 15000);
   }catch(e){
     view.screen="home";
     view.error = e && e.type==="not-found" ? `No open game with code ${code}. Check the code with your host.` : "Couldn't reach the game server. Check your connection and try again.";
