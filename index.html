@@ -524,9 +524,22 @@ function sendGuess(){
 }
 function copyLink(){
   const link = location.origin+location.pathname+location.search+"#"+pub.code;
-  const btn=$("#copy");
-  const done=()=>{btn.textContent="Copied"; setTimeout(()=>btn.textContent="Copy",1500);};
-  if(navigator.clipboard) navigator.clipboard.writeText(link).then(done,()=>{});
+  const btn=$("#copy"), shown=$("#shareLink");
+  const show=label=>{btn.textContent=label; setTimeout(()=>btn.textContent="Copy",1500);};
+  // No Clipboard API, or the browser refused it (Chrome does in another site's iframe, for example): select the
+  // link on screen and use the older copy command. If that is refused too, the link stays selected for the player to copy.
+  const fallback=()=>{
+    const range=document.createRange(), sel=document.getSelection();
+    range.selectNodeContents(shown); sel.removeAllRanges(); sel.addRange(range);
+    const plain=e=>{e.clipboardData.setData("text/plain", link); e.preventDefault();};  // just the link, not its on-screen styling
+    document.addEventListener("copy", plain);
+    let copied=false;
+    try{ copied=document.execCommand("copy"); }catch(e){}
+    document.removeEventListener("copy", plain);
+    show(copied ? "Copied" : "Copy failed");
+  };
+  if(navigator.clipboard?.writeText) navigator.clipboard.writeText(link).then(()=>show("Copied"), fallback);
+  else fallback();
 }
 
 function finalStandings(players){
@@ -604,7 +617,7 @@ function render(){
     <section class="panel" style="text-align:center">
       <span class="eyebrow">Room code</span>
       <div class="bigcode">${esc(s.code)}</div>
-      <div class="share"><code>${esc(location.origin+location.pathname+location.search+"#"+s.code)}</code><button id="copy" class="ghost">Copy</button></div>
+      <div class="share"><code id="shareLink">${esc(location.origin+location.pathname+location.search+"#"+s.code)}</code><button id="copy" class="ghost">Copy</button></div>
       <p class="note">Players open this page and enter the code, or open the link directly.</p>
     </section>
     <section class="panel">
