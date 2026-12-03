@@ -5,7 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 // Exercise the actual inline game without an MQTT connection or browser install.
-async function game() {
+// `globals` replaces parts of the page's environment, such as the relay or the clock.
+async function game(globals = {}) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
     .replace(/\nrender\(\);\s*$/, '');
@@ -37,6 +38,7 @@ async function game() {
     location: { hash: '', search: '?local', origin: 'http://localhost', pathname: '/' },
     history: { replaceState() {} }, addEventListener() {},
     setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    ...globals,
   });
   vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,getId:()=>ME,setRoom:code=>view.joinCode=code};', context);
   await context.api.identity;
@@ -64,6 +66,63 @@ test('another player submitting preserves an unfinished guess and its caret', as
 
   g.onState({ ...state, round: 2, v: 3 });
   assert.equal(g.nodes.get('#guess').value, '', 'a new round must start with an empty guess');
+});
+
+// Click Copy in the lobby of a browser whose clipboard support is described by `navigator`.
+// `copyCommandWorks` says whether that browser allows the older copy command.
+async function clickCopy(navigator, copyCommandWorks) {
+  const g = await game({ navigator });
+  const copied = {}, copyListeners = new Set();
+  let selected = null;
+  Object.assign(g.document, {
+    createRange: () => ({ selectNodeContents(node) { this.node = node; } }),
+    getSelection: () => ({ removeAllRanges() { selected = null; }, addRange(range) { selected = range.node; } }),
+    addEventListener: (type, listener) => { if (type === 'copy') copyListeners.add(listener); },
+    removeEventListener: (type, listener) => { if (type === 'copy') copyListeners.delete(listener); },
+    // As in a browser, the copy command fires a copy event, and a listener can supply what gets copied.
+    execCommand(command) {
+      if (command !== 'copy' || !copyCommandWorks) return false;
+      const event = { clipboardData: { setData(type, value) { copied[type] = value; } }, preventDefault() {} };
+      for (const listener of copyListeners) listener(event);
+      return true;
+    },
+  });
+  g.setRoom('ABCD');
+  const me = { id: g.getId(), name: 'Ian', score: 0, online: true, guessed: false, last: 0 };
+  const host = { ...me, id: 'b'.repeat(32), name: 'Host' };
+  g.onState({ code: 'ABCD', host: host.id, phase: 'lobby', players: [host, me],
+    round: 0, total: 8, q: null, msLeft: 0, reveal: null, v: 1 });
+  const button = g.nodes.get('#copy');
+  button.onclick();
+  await new Promise(resolve => setImmediate(resolve));  // let the Clipboard API answer
+  return { button, copied, selected, shown: g.nodes.get('#shareLink'), copyListeners };
+}
+const refused = { clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } } };
+
+test('the Copy button uses the Clipboard API when the browser allows it', async () => {
+  const written = [];
+  const { button, selected } = await clickCopy({ clipboard: { writeText: async text => { written.push(text); } } }, true);
+  assert.deepEqual(written, ['http://localhost/?local#ABCD']);
+  assert.equal(button.textContent, 'Copied');
+  assert.equal(selected, null, 'nothing on the page is selected');
+});
+
+for (const [browser, navigator] of [['has no Clipboard API', {}], ['refuses the Clipboard API', refused]]) {
+  test(`the Copy button still copies the link when the browser ${browser}`, async () => {
+    const { button, copied, selected, shown, copyListeners } = await clickCopy(navigator, true);
+    assert.deepEqual(copied, { 'text/plain': 'http://localhost/?local#ABCD' }, 'just the link, as plain text');
+    assert.equal(selected, shown, 'the link on screen is selected');
+    assert.equal(button.textContent, 'Copied');
+    assert.equal(copyListeners.size, 0, 'copies the player makes later are left alone');
+  });
+}
+
+test('if the browser refuses every way to copy, the link stays selected for the player to copy', async () => {
+  const { button, copied, selected, shown, copyListeners } = await clickCopy(refused, false);
+  assert.deepEqual(copied, {});
+  assert.equal(selected, shown, 'the link on screen is selected');
+  assert.equal(button.textContent, 'Copy failed');
+  assert.equal(copyListeners.size, 0);
 });
 
 test('the host rejects guesses after the deadline even if its timer was delayed', async () => {
