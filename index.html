@@ -263,17 +263,65 @@ async function unseal(env, {expectId, expectKey}){
      state  retained, the full public game state, published by the host on every change (signed)
      up     player -> host messages, each signed by the sender (see "identity")
      dm/<id> host -> one player (only "room full", signed)                                             */
-const BROKER = "wss://broker.emqx.io:8084/mqtt";
+// Public relays, in order of preference. The host opens its room on the first one that answers; players look on all of
+// them, because a room code doesn't say which one that was.
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
 const topic = (code, t) => `ballpark-ia/v1/${code}/${t}`;
-function mq(will){
-  return mqtt.connect(BROKER, {clientId:"bp_"+Math.random().toString(36).slice(2,12), clean:true, keepalive:15,
+function mq(url, will){
+  return mqtt.connect(url, {clientId:"bp_"+Math.random().toString(36).slice(2,12), clean:true, keepalive:15,
     reconnectPeriod:2000, connectTimeout:10000, will});
 }
-function connected(c){
-  return new Promise((res, rej) => { const t=setTimeout(()=>rej({type:"timeout"}),12000); c.once("connect",()=>{clearTimeout(t);res();}); });
+function connected(c){  // gives up after 12 s and ends the client, so it doesn't keep retrying in the background
+  return new Promise((res, rej) => { const t=setTimeout(()=>{ c.end(true); rej({type:"timeout"}); },12000); c.once("connect",()=>{clearTimeout(t);res();}); });
 }
 const enc = o => JSON.stringify(o);
 const dec = b => { try{ const s=b.toString(); return s?JSON.parse(s):null; }catch(e){ return null; } };
+
+/* is a room with this code open on this relay? waits up to ms for its retained "alive", then stops listening */
+function hasRoom(c, code, ms){
+  return new Promise(res => {
+    const t = setTimeout(()=>res(false), ms);
+    c.on("message", (tp, b) => { if(tp===topic(code,"alive") && b.length){ clearTimeout(t); res(true); } });
+    c.subscribe(topic(code,"alive"), {qos:1});
+  }).then(open => { c.removeAllListeners("message"); c.unsubscribe(topic(code,"alive")); return open; });
+}
+
+/* host: connect to the first relay that answers. Each relay gets a 3 s head start on the next, so a room only lands on
+   a later relay when the earlier ones are slow or down. Rejects {type:"timeout"} when none answers. */
+function connectFirst(will){
+  return new Promise((res, rej) => {
+    let left = BROKERS.length, kept = false;
+    BROKERS.forEach((url, i) => setTimeout(async () => {
+      try{
+        if (kept) return;  // an earlier relay answered first
+        const c = mq(url, will);
+        await connected(c);
+        if (!kept){ kept = true; return res(c); }
+        c.end(true);
+      }catch(e){}  // no answer within 12 s, and connected() has closed it
+      if (!--left && !kept) rej({type:"timeout"});
+    }, i*3000));
+  });
+}
+
+/* player: look on every relay at once and keep the first connection that has the room; the others close once their
+   own check is done. Rejects {type:"not-found"} when the relays that answered don't have it, or {type:"timeout"} when
+   none answered. */
+function findRoom(code){
+  return new Promise((res, rej) => {
+    let left = BROKERS.length, answered = false, kept = false;
+    BROKERS.forEach(async url => {
+      try{
+        const c = mq(url);  // no last will: a will can't carry a fresh signature, so a dropped player times out instead
+        await connected(c);
+        answered = true;
+        if (await hasRoom(c, code, 4000) && !kept){ kept = true; return res(c); }
+        c.end(true);
+      }catch(e){}  // no answer within 12 s, and connected() has closed it
+      if (!--left && !kept) rej({type: answered ? "not-found" : "timeout"});
+    });
+  });
+}
 
 /* host: openHost(code, onUp) -> {state(s), dm(id,d), close()} ; rejects {type:"taken"} if the code is in use */
 async function openHost(code, onUp){
@@ -284,15 +332,9 @@ async function openHost(code, onUp){
     return { state:s=>{last=s; ch.postMessage({k:"state",d:s});}, dm:(id,d)=>ch.postMessage({k:"dm",id,d}),
              close:()=>{ ch.postMessage({k:"gone"}); ch.close(); } };
   }
-  const c = mq({topic:topic(code,"alive"), payload:"", qos:1, retain:true});
-  await connected(c);
+  const c = await connectFirst({topic:topic(code,"alive"), payload:"", qos:1, retain:true});
   // is this code already taken by a live room?
-  const taken = await new Promise(res => {
-    const t = setTimeout(()=>res(false), 1500);
-    c.on("message", (tp, b) => { if(tp===topic(code,"alive") && b.length){ clearTimeout(t); res(true); } });
-    c.subscribe(topic(code,"alive"), {qos:1});
-  });
-  c.removeAllListeners("message"); c.unsubscribe(topic(code,"alive"));
+  const taken = await hasRoom(c, code, 1500);
   if (taken){ c.end(true); throw {type:"taken"}; }
   let last = null;
   const announce = () => { c.publish(topic(code,"alive"), ME, {qos:1, retain:true}); if(last) c.publish(topic(code,"state"), enc(last), {qos:1, retain:true}); };
@@ -316,8 +358,7 @@ async function openClient(code, h){
     ch.postMessage({k:"hello"});
     return api;
   }
-  const c = mq();  // no last will: a will can't carry a fresh signature, so a dropped player times out instead
-  await connected(c);
+  const c = await findRoom(code);
   let alive = false, goneTimer = null, found;
   const foundP = new Promise(r => found = r);
   c.on("message", (tp, b) => {
