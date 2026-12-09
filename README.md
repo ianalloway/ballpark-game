@@ -11,7 +11,7 @@ A real-time party game for 2–8 players, each on their own device.
 4. The host can choose 4, 8, or 12 rounds in the lobby. The default is 8. The highest score after the last round wins. Rematches use the same length. At the final whistle, any player can download the standings as a text file with the match length, shared places, and points.
 
 ## How it works
-One static page, no backend. The host's browser runs the game and is the referee. Players' browsers talk to it through a public MQTT broker (EMQX) over secure WebSockets, so it works across different networks, phones and VPNs. The room code picks the channel. If the host closes their tab, the game ends.
+One static page, no backend. The host's browser runs the game and is the referee. Players' browsers talk to it through a public MQTT broker over secure WebSockets, so it works across different networks, phones and VPNs. The host uses EMQX, or HiveMQ if EMQX doesn't answer within a few seconds, and players look for the room on both. The room code picks the channel. If the host closes their tab, the game ends.
 
 Add `?local` to the URL to test with two tabs in one browser without any network.
 

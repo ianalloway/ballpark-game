@@ -5,7 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 // Exercise the actual inline game without an MQTT connection or browser install.
-async function game() {
+// `globals` replaces parts of the page's environment, such as the relay or the clock.
+async function game(globals = {}) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
     .replace(/\nrender\(\);\s*$/, '');
@@ -37,10 +38,11 @@ async function game() {
     location: { hash: '', search: '?local', origin: 'http://localhost', pathname: '/' },
     history: { replaceState() {} }, addEventListener() {},
     setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    ...globals,
   });
   vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,getId:()=>ME,setRoom:code=>view.joinCode=code};', context);
   await context.api.identity;
-  return { ...context.api, nodes, document };
+  return { ...context.api, nodes, document, page: context };  // `page` holds the script's top-level functions
 }
 
 test('another player submitting preserves an unfinished guess and its caret', async () => {
@@ -76,6 +78,139 @@ test('the host rejects guesses after the deadline even if its timer was delayed'
   Host.guess(getId(), 42);
   assert.equal(revealed, true);
   assert.equal(Object.keys(Host.guesses).length, 0);
+});
+
+// The game on two fake public relays and a fake clock. A relay in `down` never answers; `rooms` maps a relay to the
+// code of the room that is open on it.
+const EMQX = 'broker.emqx.io', HIVEMQ = 'broker.hivemq.com';
+async function onRelays({ down = [], rooms = {} } = {}) {
+  let now = 0, nextTimer = 1;
+  const timers = new Map();
+  const setTimeout = (fn, ms = 0) => { timers.set(nextTimer, { fn, at: now + ms }); return nextTimer++; };
+  // Move the clock on, running timers as they come due and letting the page's promises settle in between.
+  async function wait(ms) {
+    const until = now + ms;
+    for (;;) {
+      await new Promise(resolve => setImmediate(resolve));
+      const [id, due] = [...timers].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0] ?? [];
+      if (!due) break;
+      timers.delete(id);
+      now = due.at;
+      due.fn();
+    }
+    now = until;
+  }
+  const clients = [], misuse = [];
+  const retained = new Map(Object.entries(rooms).map(([host, code]) => [`${host} ballpark-ia/v1/${code}/alive`, 'h'.repeat(32)]));
+  class Client {
+    constructor(url) {
+      this.host = new URL(url).hostname;
+      this.ended = false;
+      this.listeners = [];
+      this.topics = new Set();
+      this.published = [];
+      clients.push(this);
+      if (!down.includes(this.host)) setTimeout(() => this.emit('connect'));
+    }
+    on(type, fn) { this.listeners.push({ type, fn }); }
+    once(type, fn) { this.listeners.push({ type, fn, once: true }); }
+    removeAllListeners(type) { this.listeners = this.listeners.filter(l => l.type !== type); }
+    emit(type, ...args) {
+      if (this.ended) return;
+      for (const l of this.listeners.filter(l => l.type === type)) {
+        if (l.once) this.listeners.splice(this.listeners.indexOf(l), 1);
+        l.fn(...args);
+      }
+    }
+    usable(action) {  // after end(), mqtt.js reports these as an "error" event that nothing on the page handles
+      if (this.ended) misuse.push(`${action} on ${this.host} after closing it`);
+      return !this.ended;
+    }
+    subscribe(topics) {
+      if (!this.usable('subscribe')) return;
+      for (const topic of [topics].flat()) {
+        this.topics.add(topic);
+        const payload = retained.get(`${this.host} ${topic}`);
+        if (payload) setTimeout(() => this.topics.has(topic) && this.emit('message', topic, Buffer.from(payload)));
+      }
+    }
+    unsubscribe(topic) { if (this.usable('unsubscribe')) this.topics.delete(topic); }
+    publish(topic, payload, { retain } = {}) {
+      if (!this.usable('publish')) return;
+      this.published.push(topic);
+      if (retain) payload.length ? retained.set(`${this.host} ${topic}`, payload) : retained.delete(`${this.host} ${topic}`);
+    }
+    end() { this.ended = true; }
+  }
+  const g = await game({
+    location: { hash: '', search: '', origin: 'https://example.test', pathname: '/' },
+    mqtt: { connect: url => new Client(url) },
+    setTimeout, clearTimeout: id => timers.delete(id),
+  });
+  const open = () => clients.filter(c => !c.ended).map(c => c.host);
+  return { ...g, clients, retained, misuse, wait, open };
+}
+// Watch a promise without awaiting it, so a test can check whether it has settled by a given time.
+function outcome(promise) {
+  const result = { settled: false };
+  promise.then(value => Object.assign(result, { settled: true, value }),
+    error => Object.assign(result, { settled: true, error }));
+  return result;
+}
+const player = { state() {}, dm() {}, gone() {} };
+
+test('a player finds the room on whichever relay the host opened it on', async () => {
+  for (const [where, relays] of [
+    ['the first relay', { rooms: { [EMQX]: 'ABCD' } }],
+    ['the second relay', { rooms: { [HIVEMQ]: 'ABCD' } }],
+    ['the second relay while the first is down', { down: [EMQX], rooms: { [HIVEMQ]: 'ABCD' } }],
+  ]) {
+    const g = await onRelays(relays);
+    const joined = outcome(g.page.openClient('ABCD', player));
+    await g.wait(1000);
+    assert.equal(joined.error, undefined, where);
+    assert.equal(joined.settled, true, `joined within a second on ${where}`);
+    joined.value.send({ t: 'join' });
+    const host = Object.keys(relays.rooms)[0];
+    assert.deepEqual(g.clients.filter(c => c.published.length).map(c => c.host), [host], `talks to the host on ${where}`);
+    await g.wait(12000);
+    assert.deepEqual(g.open(), [host], `no other connection is left open (${where})`);
+    assert.deepEqual(g.misuse, []);
+  }
+});
+
+test("a player is told whether the relays don't have the room or can't be reached", async () => {
+  for (const [why, relays, wait, type] of [
+    ['wrong code', {}, 5000, 'not-found'],
+    ['no relay answers', { down: [EMQX, HIVEMQ] }, 12000, 'timeout'],
+  ]) {
+    const g = await onRelays(relays);
+    const joined = outcome(g.page.openClient('ABCD', player));
+    await g.wait(wait);
+    assert.equal(joined.error?.type, type, why);
+    assert.deepEqual(g.clients.map(c => c.host), [EMQX, HIVEMQ], `both relays were tried (${why})`);
+    assert.deepEqual(g.open(), [], `no connection is left open (${why})`);
+    assert.deepEqual(g.misuse, []);
+  }
+});
+
+test('the host opens its room on the first relay that answers', async () => {
+  for (const [down, expected, within] of [[[], EMQX, 2000], [[EMQX], HIVEMQ, 5000], [[EMQX, HIVEMQ], null, 15000]]) {
+    const g = await onRelays({ down });
+    const opened = outcome(g.page.openHost('ABCD', () => {}));
+    await g.wait(within);  // including the 1.5 s check that the code isn't taken
+    assert.equal(opened.settled, true, `settled within ${within / 1000} s`);
+    if (expected) {
+      assert.equal(opened.error, undefined);
+      assert.equal(g.retained.get(`${expected} ballpark-ia/v1/ABCD/alive`), g.getId(), `the room is on ${expected}`);
+    } else {
+      assert.equal(opened.error?.type, 'timeout', 'no relay answers');
+    }
+    assert.deepEqual(g.clients.map(c => c.host), [EMQX, HIVEMQ].slice(0, down.length + 1), 'relays are tried in order');
+    await g.wait(15000);
+    assert.deepEqual(g.open(), expected ? [expected] : [], 'only the room connection is left open');
+    assert.deepEqual(g.misuse, []);
+  }
 });
 
 test('an on-time guess is accepted once', async () => {
