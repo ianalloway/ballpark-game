@@ -5,7 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 // Exercise the actual inline game without an MQTT connection or browser install.
-async function game() {
+// `globals` replaces parts of the page's environment, such as the relay or the clock.
+async function game(globals = {}) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]
     .replace(/\nrender\(\);\s*$/, '');
@@ -37,6 +38,7 @@ async function game() {
     location: { hash: '', search: '?local', origin: 'http://localhost', pathname: '/' },
     history: { replaceState() {} }, addEventListener() {},
     setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    ...globals,
   });
   vm.runInContext(source + '\n;globalThis.api={Host,identity,onState,finalStandings,scorecardText,getId:()=>ME,setRoom:code=>view.joinCode=code};', context);
   await context.api.identity;
@@ -117,6 +119,18 @@ for (const total of [4, 8, 12]) {
     assert.equal(Host.deck.length, total);
   });
 }
+
+test("a room code comes from the browser's cryptographic random source, with every letter equally likely", async () => {
+  // A byte from 240 up would favor the first 16 letters, so the page draws again; the rest pick a letter by remainder.
+  const bytes = [240, 0, 255, 23, 24, 239];
+  const { Host } = await game({
+    BroadcastChannel: class { postMessage() {} close() {} },
+    crypto: { subtle: webcrypto.subtle, getRandomValues(array) { array.set(bytes.splice(0, array.length)); return array; } },
+  });
+  await Host.start('Ian');
+  assert.ok(bytes.length < 6, 'the code comes from the random source');
+  assert.equal(Host.code, 'AZAZ', 'bytes 240 and 255 are drawn again');
+});
 
 test('final scorecards preserve ties, skip tied places, and keep each player on one line', async () => {
   const { finalStandings, scorecardText } = await game();
