@@ -153,7 +153,14 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = (n, q) => esc(Number(n).toLocaleString("en-US", {maximumFractionDigits: 2, useGrouping: !/\byear\b/i.test(q||"")})); // no "1,903" for years
 const parseGuess = s => { const t = String(s).replace(/[,\s]/g, ""); if (!/^-?\d*\.?\d+$/.test(t)) return null; const n = Number(t); return Number.isFinite(n) ? n : null; };
-const randCode = () => Array.from({length:4}, () => CODE_CHARS[Math.floor(Math.random()*CODE_CHARS.length)]).join("");
+// Room codes come from the browser's cryptographic random source. A byte from 240 up would favor the first 16 letters
+// (256 isn't a multiple of 24), so it's drawn again.
+const randCode = () => {
+  const limit = 256 - 256 % CODE_CHARS.length;
+  let code = "";
+  while (code.length < 4){ const [b] = crypto.getRandomValues(new Uint8Array(1)); if (b < limit) code += CODE_CHARS[b % CODE_CHARS.length]; }
+  return code;
+};
 const shuffle = a => { a = a.slice(); for (let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a; };
 /* ---------------- untrusted input ----------------
    The relay is public, so anyone who knows the room code can publish to its topics. Every game
